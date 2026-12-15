@@ -28,6 +28,9 @@
 `scripts/harness-check.mjs` は依存のない Node スクリプトで、正本はこのリポジトリにある。複製先へはファイルごと写す。
 
 - `harness.config.json`: 検査対象（`include` / `exclude`）とルール（`id`、正規表現 `pattern`、許可する場所 `allow`、ルール単位の対象 `include`、失敗時の `message`）。
+  - `"scope": "repository"` のルールは、トップレベルの `include` / `exclude` にかかわらず、Git が追跡する全ファイル（`git ls-files`）から自分の `include` / `exclude` で選ぶ。Git に入らない `.env` などと、追跡しているリンクは見ない。秘密情報のように、置き場所を問わず止めたい形に使う。
+  - `"redact": true` のルールが当たった行は、出力・baseline・`--self-test` の失敗表示に値と行を出さず、場所と例の番号だけを出す。同じ行をほかのルールが見つけたときも伏せる。`"baseline": "text"` とは併用できない。
+  - `scope`・`redact` の値の誤りと、`redact` と `"baseline": "text"` の併用は、どのモードでも走らせる前に失敗する。
 - `harness-baseline.json`: 導入時点の既存違反をファイル・ルールごとの件数で記録した上限。
 
 | 状況 | 結果 |
