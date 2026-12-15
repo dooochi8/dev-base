@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -362,7 +362,7 @@ const secretRule = {
 const secretConfig = { include: ["src/**/*.ts"], rules: [secretRule, commentRule] };
 
 function gitProject(tracked, untracked = {}) {
-  const root = project({ ...tracked, ".gitignore": ".env\n.dev.vars\n" }, secretConfig);
+  const root = project({ ...tracked, ".gitignore": ".env\n.dev.vars\nsrc/local.ts\n" }, secretConfig);
   symlinkSync("src", path.join(root, "linked-src"));
   execFileSync("git", ["init", "-q"], { cwd: root });
   execFileSync("git", ["add", "-A"], { cwd: root });
@@ -382,8 +382,8 @@ test("a redact rule reports only the location, never the matched value or line",
   assert.ok(!output.includes("const key"), output);
 });
 
-test("a line a redact rule matches is hidden from every other rule's output, tracked or not", () => {
-  for (const root of [gitProject({ "src/config.ts": `// temporary ${fakeKeyId}\n` }), gitProject({}, { "src/draft.ts": `// temporary ${fakeKeyId}\n` })]) {
+test("a line a redact rule matches is hidden from every other rule's output, even in a file the redact rule skips", () => {
+  for (const root of [gitProject({ "src/config.ts": `// temporary ${fakeKeyId}\n` }), gitProject({}, { "src/local.ts": `// temporary ${fakeKeyId}\n` })]) {
     const { code, output } = check(root);
     assert.equal(code, 1);
     assert.match(output, /\[code-comment\]/u);
@@ -392,14 +392,14 @@ test("a line a redact rule matches is hidden from every other rule's output, tra
   }
 });
 
-test("a repository-scope rule scans every tracked file outside the top-level include, and skips untracked files and tracked links", () => {
+test("a repository-scope rule scans every file Git has or could take, and skips ignored files and links", () => {
   const value = `KEY=${fakeKeyId}\n`;
   const root = gitProject(
     { ".env.example": value, "docs/setup.md": value, "infra/deploy.yml": value, "db/0001_seed.sql": value },
     { ".env": value, "apps/api/.dev.vars": value, "notes/draft.md": value },
   );
   const reported = [...check(root).output.matchAll(/\[secret-literal\] (\S+):/gu)].map((match) => match[1]).toSorted();
-  assert.deepEqual(reported, [".env.example", "db/0001_seed.sql", "docs/setup.md", "infra/deploy.yml"]);
+  assert.deepEqual(reported, [".env.example", "db/0001_seed.sql", "docs/setup.md", "infra/deploy.yml", "notes/draft.md"]);
 });
 
 test("a redact rule records no value in the baseline, including another rule's text baseline", () => {
@@ -435,4 +435,58 @@ test("an invalid scope or redact, or redact with a text baseline, stops every mo
       assert.match(output, message);
     }
   }
+});
+
+test("a file a redact rule matches is hidden whole from other rules, so a private key body never shows", () => {
+  const pem = [["-----BEGIN ", "PRIVATE KEY-----"].join(""), "// MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", "-----END PRIVATE KEY-----"].join("\n");
+  const rule = { ...secretRule, pattern: "\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----" };
+  const root = gitProject({ "src/fixture.ts": `export const pem = \`\n${pem}\n\`;\n` });
+  writeFileSync(path.join(root, "harness.config.json"), JSON.stringify({ ...secretConfig, rules: [rule, commentRule] }));
+  const { code, output } = check(root);
+  assert.equal(code, 1);
+  assert.match(output, /\[code-comment\] src\/fixture\.ts/u);
+  assert.ok(!output.includes("MIIEvQ"), output);
+});
+
+test("a tracked file deleted from the working tree does not stop the scan", () => {
+  const root = gitProject({ "docs/old.md": "old\n", "docs/setup.md": `KEY=${fakeKeyId}\n` });
+  rmSync(path.join(root, "docs/old.md"));
+  const { code, output } = check(root);
+  assert.equal(code, 1);
+  assert.match(output, /\[secret-literal\] docs\/setup\.md/u);
+});
+
+test("a repository-scope rule outside a Git work tree fails with the reason", () => {
+  const { code, output } = check(project({ "docs/setup.md": "ok\n" }, secretConfig));
+  assert.equal(code, 1);
+  assert.match(output, /scope: "repository" のルールは Git の作業ツリーで実行する/u);
+});
+
+test("self-test hides another rule's example that has a redact rule's shape", () => {
+  const timer = { id: "raw-timer", pattern: "\\bsetTimeout\\s*\\(", include: ["src/**"], message: "m", examples: { bad: [`schedule("${fakeKeyId}");`], good: ["schedule(run);"] } };
+  const { code, output } = check(project({}, { include: ["src/**"], rules: [secretRule, timer] }), "--self-test");
+  assert.equal(code, 1);
+  assert.match(output, /\[raw-timer\] misses bad example: #1/u);
+  assert.ok(!output.includes(fakeKeyId), output);
+});
+
+test("a rule with the wrong shape stops the check before it runs", () => {
+  const timer = { id: "raw-timer", pattern: "\\bsetTimeout\\s*\\(", include: ["src/**"], message: "m", examples: { bad: ["setTimeout(run, 0);"], good: ["schedule(run);"] } };
+  const cases = [
+    [{ ...timer, baseline: "txt" }, /\[raw-timer\] baseline must be "text" or absent/u],
+    [{ ...timer, include: "src/**" }, /\[raw-timer\] include must be a list of globs/u],
+    [{ ...timer, allow: [1] }, /\[raw-timer\] allow must be a list of globs/u],
+    [{ ...timer, pattern: 1 }, /\[raw-timer\] pattern must be a string/u],
+    [{ ...timer, message: undefined }, /\[raw-timer\] message must be a string/u],
+    [{ ...timer, flags: 1 }, /\[raw-timer\] flags must be a string/u],
+  ];
+  for (const [rule, message] of cases) {
+    const { code, output } = check(project({ "src/a.ts": "ok\n" }, { include: ["src/**"], rules: [rule] }));
+    assert.equal(code, 1, message.source);
+    assert.match(output, message);
+  }
+});
+
+test("a glob matches a file name that contains a newline", () => {
+  assert.ok(globToRegExp("**").test("docs/a\nb.md"));
 });
