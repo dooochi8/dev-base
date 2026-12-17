@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -21,11 +22,18 @@ export function globToRegExp(glob) {
       source += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
     }
   }
-  return new RegExp(`^${source}$`);
+  return new RegExp(`^${source}$`, "s");
+}
+
+const compiledGlobs = new Map();
+
+function compiledGlob(glob) {
+  if (!compiledGlobs.has(glob)) compiledGlobs.set(glob, globToRegExp(glob));
+  return compiledGlobs.get(glob);
 }
 
 function matchesAny(file, globs = []) {
-  return globs.some((glob) => globToRegExp(glob).test(file));
+  return globs.some((glob) => compiledGlob(glob).test(file));
 }
 
 function walk(root, directory, files) {
@@ -37,13 +45,43 @@ function walk(root, directory, files) {
   }
 }
 
-export function listFiles(root, config) {
-  const files = [];
-  walk(root, "", files);
-  return files
-    .filter((file) => matchesAny(file, config.include))
-    .filter((file) => !matchesAny(file, config.exclude))
-    .toSorted();
+function insideGitWorkTree(root) {
+  try {
+    return execFileSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
+function repositoryFiles(root) {
+  return execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+    .split("\0")
+    .filter((file) => file !== "" && existsSync(path.join(root, file)) && lstatSync(path.join(root, file)).isFile());
+}
+
+function inDefaultScope(file, config) {
+  return matchesAny(file, config.include) && !matchesAny(file, config.exclude);
+}
+
+function appliesTo(rule, file) {
+  if (rule.include && !matchesAny(file, rule.include)) return false;
+  return !matchesAny(file, rule.allow) && !matchesAny(file, rule.exclude);
+}
+
+const isGlobList = (value) => Array.isArray(value) && value.every((glob) => typeof glob === "string");
+
+export function configProblems(config) {
+  const problems = [];
+  for (const rule of config.rules) {
+    for (const key of ["pattern", "message"]) if (typeof rule[key] !== "string") problems.push(`[${rule.id}] ${key} must be a string`);
+    if (rule.flags !== undefined && typeof rule.flags !== "string") problems.push(`[${rule.id}] flags must be a string`);
+    for (const key of ["include", "allow", "exclude"]) if (rule[key] !== undefined && !isGlobList(rule[key])) problems.push(`[${rule.id}] ${key} must be a list of globs`);
+    if (rule.baseline !== undefined && rule.baseline !== "text") problems.push(`[${rule.id}] baseline must be "text" or absent`);
+    if (rule.scope !== undefined && rule.scope !== "repository") problems.push(`[${rule.id}] scope must be "repository" or absent`);
+    if (rule.redact !== undefined && typeof rule.redact !== "boolean") problems.push(`[${rule.id}] redact must be true, false or absent`);
+    if (rule.redact === true && isTextRule(rule)) problems.push(`[${rule.id}] redact cannot be combined with "baseline": "text", which records the matched text`);
+  }
+  return problems;
 }
 
 function matchesOf(rule) {
@@ -68,21 +106,36 @@ export function commentAt(line, index) {
   return comment;
 }
 
+const REDACTED = "（値は表示しない）";
+
+function hitAt(rule, line, index, match, hidden) {
+  if (hidden) return { line: index + 1, text: REDACTED };
+  const hit = { line: index + 1, text: line.trim() };
+  if (isTextRule(rule)) hit.key = commentAt(line, match.index);
+  return hit;
+}
+
+function matchesAnyRule(rules, line) {
+  return rules.some((rule) => matchesOf(rule)(line).length > 0);
+}
+
 export function scan(root, config) {
   const findings = {};
-  for (const file of listFiles(root, config)) {
+  const walked = [];
+  walk(root, "", walked);
+  const inDefault = new Set(walked.filter((file) => inDefaultScope(file, config)));
+  const inRepository = new Set(config.rules.some((rule) => rule.scope === "repository") ? repositoryFiles(root) : []);
+  const redacting = config.rules.filter((rule) => rule.redact);
+  for (const file of [...new Set([...inDefault, ...inRepository])].toSorted()) {
+    const rules = config.rules.filter((rule) => (rule.scope === "repository" ? inRepository : inDefault).has(file) && appliesTo(rule, file));
+    if (rules.length === 0) continue;
     const lines = readFileSync(path.join(root, file), "utf8").split("\n");
-    for (const rule of config.rules) {
-      if (rule.include && !matchesAny(file, rule.include)) continue;
-      if (matchesAny(file, rule.allow) || matchesAny(file, rule.exclude)) continue;
+    const hidden = lines.some((line) => matchesAnyRule(redacting, line));
+    for (const rule of rules) {
       const matchesIn = matchesOf(rule);
       const hits = [];
       lines.forEach((line, index) => {
-        for (const match of matchesIn(line)) {
-          const hit = { line: index + 1, text: line.trim() };
-          if (isTextRule(rule)) hit.key = commentAt(line, match.index);
-          hits.push(hit);
-        }
+        for (const match of matchesIn(line)) hits.push(hitAt(rule, line, index, match, hidden));
       });
       if (hits.length > 0) (findings[rule.id] ??= {})[file] = hits;
     }
@@ -202,6 +255,7 @@ export function rewriteFile(rule, baseline, findings, file) {
 
 export function selfTest(config) {
   const failures = [];
+  const redacting = config.rules.filter((rule) => rule.redact);
   for (const rule of config.rules) {
     const { bad = [], good = [] } = rule.examples ?? {};
     if (bad.length === 0 || good.length === 0) {
@@ -209,8 +263,13 @@ export function selfTest(config) {
       continue;
     }
     const count = occurrences(rule);
-    for (const line of bad) if (count(line) === 0) failures.push(`[${rule.id}] misses bad example: ${line}`);
-    for (const line of good) if (count(line) > 0) failures.push(`[${rule.id}] flags good example: ${line}`);
+    const label = (line, index) => (rule.redact || matchesAnyRule(redacting, line) ? `#${index + 1}` : line);
+    bad.forEach((line, index) => {
+      if (count(line) === 0) failures.push(`[${rule.id}] misses bad example: ${label(line, index)}`);
+    });
+    good.forEach((line, index) => {
+      if (count(line) > 0) failures.push(`[${rule.id}] flags good example: ${label(line, index)}`);
+    });
   }
   return failures;
 }
@@ -257,6 +316,11 @@ export function run(argv, log = console.log) {
   const configPath = path.resolve(options.root, options.config);
   const baselinePath = path.resolve(options.root, options.baseline);
   const config = JSON.parse(readFileSync(configPath, "utf8"));
+  const problems = configProblems(config);
+  if (problems.length > 0) {
+    for (const problem of problems) log(`✖ ${problem}`);
+    return 1;
+  }
 
   if (options.mode === "self-test") {
     const failures = selfTest(config);
@@ -264,6 +328,11 @@ export function run(argv, log = console.log) {
     if (failures.length > 0) return 1;
     log(`harness: ${config.rules.length} rules caught their bad examples and spared their good ones.`);
     return 0;
+  }
+
+  if (config.rules.some((rule) => rule.scope === "repository") && !insideGitWorkTree(options.root)) {
+    log(`harness: scope: "repository" のルールは Git の作業ツリーで実行する（${options.root} は作業ツリーではない）。`);
+    return 1;
   }
 
   const findings = scan(options.root, config);
