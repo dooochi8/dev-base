@@ -166,7 +166,8 @@ function compareFile(rule, file, hits, allowance) {
     return {};
   }
   const actual = tally(hits);
-  const excess = Object.entries(actual).filter(([text, count]) => count > (allowance[text] ?? 0)).map(([text, count]) => [text, count - (allowance[text] ?? 0)]);
+  const allowed = (text) => (Object.hasOwn(allowance, text) ? allowance[text] : 0);
+  const excess = Object.entries(actual).filter(([text, count]) => count > allowed(text)).map(([text, count]) => [text, count - allowed(text)]);
   if (excess.length === 0) return {};
   const unexpected = new Set(excess.map(([text]) => text));
   const extra = excess.reduce((sum, [, count]) => sum + count, 0);

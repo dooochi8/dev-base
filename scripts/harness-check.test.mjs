@@ -208,6 +208,8 @@ test("本文が Object の持つ名前でも件数を記録し、adopted とい�
   assert.equal(check(root, "--init").code, 0);
   assert.deepEqual(baselineOf(root)["bare-name"], { "src/a.ts": { constructor: 1 } });
   assert.equal(check(root).code, 0);
+  writeFileSync(path.join(root, "harness-baseline.json"), JSON.stringify({ "bare-name": { "src/a.ts": { other: 1 } } }));
+  assert.match(check(root).output, /1 new or rewritten/u);
   assert.match(check(project({}, { ...config, rules: [{ ...config.rules[0], id: "adopted" }] })).output, /\[adopted\] id is reserved/u);
 });
 
