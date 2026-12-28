@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -95,6 +95,122 @@ test("a fixed occurrence fails until pruned, and prune never grows the baseline"
   assert.equal(check(root, "--prune").code, 0);
   assert.deepEqual(baselineOf(root), { adopted: ["domain-react", "raw-timer"], "raw-timer": { "src/a.ts": 1 } });
   assert.equal(check(root).code, 1);
+});
+
+const baselineReadingModes = [[], ["--prune"], ["--adopt", "raw-timer"], ["--migrate-text", "code-comment"], ["--rewrite", "code-comment", "src/a.ts"]];
+const commentedConfig = { ...config, rules: [...config.rules, { id: "code-comment", pattern: "//", baseline: "text", message: "move it" }] };
+
+test("明示した --baseline のファイルがなければ、どのモードでも理由を出して失敗し、ファイルを作らない", () => {
+  for (const name of ["typo.json", "harness-baseline.json"]) {
+    for (const mode of baselineReadingModes) {
+      const root = project({ "src/a.ts": "export const a = 1;\n" }, commentedConfig);
+      const { code, output } = check(root, ...mode, "--baseline", name);
+      const label = [...mode, name].join(" ");
+      assert.equal(code, 1, label);
+      assert.equal(output, `✖ --baseline で指定した ${name} がない。`, label);
+      assert.ok(!existsSync(path.join(root, name)), label);
+    }
+  }
+});
+
+test("--baseline を省いて既定のファイルがなければ、空の baseline として検査する", () => {
+  assert.equal(check(project({ "src/a.ts": "export const a = 1;\n" })).code, 0);
+  const { code, output } = check(project({ "src/a.ts": "setTimeout(a, 0);\n" }));
+  assert.equal(code, 1);
+  assert.match(output, /src\/a\.ts: 1 found, 0 allowed/u);
+});
+
+test("明示した --baseline は --init で作れ、その後の検査はそのファイルの上限を使う", () => {
+  const root = project({ "src/a.ts": "setTimeout(a, 0);\n" });
+  assert.equal(check(root, "--init", "--baseline", "other.json").code, 0);
+  assert.equal(check(root, "--baseline", "other.json").code, 0);
+  assert.equal(check(root).code, 1);
+});
+
+test("baseline を JSON の baseline の形として読めなければ、どのモードでも理由を出して失敗し、書き換えない", () => {
+  const syntax = /^✖ \S+ を JSON として読めない（.+）。$/u;
+  const shape = /^✖ \S+ は baseline の形ではない。/u;
+  const unreadable = [
+    ["", syntax],
+    ["{\"adopted\":", syntax],
+    ["null", shape],
+    ["[]", shape],
+    ["\"raw-timer\"", shape],
+    [JSON.stringify(config), shape],
+    [JSON.stringify({ adopted: 5 }), shape],
+    [JSON.stringify({ adopted: [5] }), shape],
+    [JSON.stringify({ adopted: ["raw-timer", 5] }), shape],
+    [JSON.stringify({ "raw-timer": null }), shape],
+    [JSON.stringify({ "raw-timer": [1] }), shape],
+    ...[null, "many", -1, 1.5, [1], { "setTimeout(a, 0);": "1" }].map((allowance) => [JSON.stringify({ "raw-timer": { "src/a.ts": allowance } }), shape]),
+  ];
+  for (const [content, reason] of unreadable) {
+    for (const [name, ...flags] of [["harness-baseline.json"], ["other.json", "--baseline", "other.json"]]) {
+      for (const mode of baselineReadingModes) {
+        const root = project({ "src/a.ts": "setTimeout(a, 0);\n", [name]: content }, commentedConfig);
+        const { code, output } = check(root, ...mode, ...flags);
+        const label = [name, content, ...mode].join(" ");
+        assert.equal(code, 1, label);
+        assert.match(output, reason, label);
+        assert.ok(output.startsWith(`✖ ${name} `), label);
+        assert.equal(readFileSync(path.join(root, name), "utf8"), content, label);
+      }
+    }
+  }
+});
+
+test("--init は壊れた baseline も上書きせず、--self-test は明示した baseline を読まない", () => {
+  const broken = project({ "src/a.ts": "export const a = 1;\n", "harness-baseline.json": "{" });
+  const { code, output } = check(broken, "--init");
+  assert.equal(code, 1);
+  assert.match(output, /already exists/u);
+  assert.equal(readFileSync(path.join(broken, "harness-baseline.json"), "utf8"), "{");
+  const examples = { bad: ["setTimeout(run, 0);"], good: ["run();"] };
+  const root = project({}, { ...config, rules: [{ ...config.rules[0], examples }] });
+  assert.equal(check(root, "--self-test", "--baseline", "typo.json").code, 0);
+});
+
+test("--baseline の値がない・空なら、理由を出して失敗する", () => {
+  const root = project({ "src/a.ts": "export const a = 1;\n" });
+  for (const flags of [["--baseline"], ["--init", "--baseline"], ["--baseline", ""]]) {
+    assert.deepEqual(check(root, ...flags), { code: 1, output: "✖ --baseline にはファイルのパスが要る。" }, flags.join(" "));
+  }
+});
+
+test("baseline のパスがディレクトリなら、理由を出して失敗する", () => {
+  const root = project({ "src/a.ts": "export const a = 1;\n" });
+  const { code, output } = check(root, "--baseline", "src");
+  assert.equal(code, 1);
+  assert.match(output, /^✖ src を読めない（EISDIR.*）/u);
+});
+
+test("空・adopted のない形・件数 0 の baseline は、正しい形として受け入れる", () => {
+  for (const [source, baseline] of [
+    ["export const a = 1;\n", {}],
+    ["export const a = 1;\n", { "raw-timer": { "src/a.ts": 0 } }],
+    ["setTimeout(a, 0);\n", { "raw-timer": { "src/a.ts": 1 } }],
+  ]) {
+    const { code, output } = check(project({ "src/a.ts": source, "harness-baseline.json": JSON.stringify(baseline) }));
+    assert.equal(code, 0, output);
+  }
+});
+
+test("件数で数えるルールは、本文の形の記録が残っていても合計を上限にする", () => {
+  const recorded = JSON.stringify({ "raw-timer": { "src/a.ts": { "setTimeout(a, 0);": 1 } } });
+  assert.equal(check(project({ "src/a.ts": "setTimeout(a, 0);\n", "harness-baseline.json": recorded }, config)).code, 0);
+  const { code, output } = check(project({ "src/a.ts": "setTimeout(a, 0);\nsetTimeout(b, 0);\n", "harness-baseline.json": recorded }, config));
+  assert.equal(code, 1);
+  assert.match(output, /src\/a\.ts: 2 found, 1 allowed/u);
+});
+
+test("本文が Object の持つ名前でも件数を記録し、adopted という id のルールは拒む", () => {
+  const root = project({ "src/a.ts": "constructor\n" }, { ...config, rules: [{ id: "bare-name", pattern: "constructor", baseline: "text", message: "rename" }] });
+  assert.equal(check(root, "--init").code, 0);
+  assert.deepEqual(baselineOf(root)["bare-name"], { "src/a.ts": { constructor: 1 } });
+  assert.equal(check(root).code, 0);
+  writeFileSync(path.join(root, "harness-baseline.json"), JSON.stringify({ "bare-name": { "src/a.ts": { other: 1 } } }));
+  assert.match(check(root).output, /1 new or rewritten/u);
+  assert.match(check(project({}, { ...config, rules: [{ ...config.rules[0], id: "adopted" }] })).output, /\[adopted\] id is reserved/u);
 });
 
 test("unknown arguments are rejected", () => {

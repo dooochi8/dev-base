@@ -39,6 +39,9 @@
 | baseline の件数を超えた | 失敗 |
 | baseline より減った | 失敗（`--prune` で上限を下げるまで） |
 | baseline と一致 | 成功 |
+| `--baseline` で指定したファイルがない | 失敗（理由を表示。`--init` は新しく作り、`--self-test` は読まない） |
+| 既定の `harness-baseline.json` がない（`--init` の前） | 空の baseline として検査する |
+| baseline を読めない、JSON ではない、または `--init` が作る形ではない | 失敗（理由を表示し、ファイルは書き換えない） |
 
 - `--init`: baseline がない時だけ作る。二度目は拒否する。
 - `--prune`: 上限を現在の件数まで下げる。

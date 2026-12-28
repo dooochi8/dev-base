@@ -73,6 +73,7 @@ const isGlobList = (value) => Array.isArray(value) && value.every((glob) => type
 export function configProblems(config) {
   const problems = [];
   for (const rule of config.rules) {
+    if (rule.id === "adopted") problems.push("[adopted] id is reserved for the baseline's list of adopted rules");
     for (const key of ["pattern", "message"]) if (typeof rule[key] !== "string") problems.push(`[${rule.id}] ${key} must be a string`);
     if (rule.flags !== undefined && typeof rule.flags !== "string") problems.push(`[${rule.id}] flags must be a string`);
     for (const key of ["include", "allow", "exclude"]) if (rule[key] !== undefined && !isGlobList(rule[key])) problems.push(`[${rule.id}] ${key} must be a list of globs`);
@@ -148,7 +149,7 @@ function isTextRule(rule) {
 }
 
 export function tally(hits = []) {
-  const byText = {};
+  const byText = Object.create(null);
   for (const hit of hits) byText[hit.key ?? hit.text] = (byText[hit.key ?? hit.text] ?? 0) + 1;
   return byText;
 }
@@ -160,12 +161,13 @@ export function total(allowance) {
 
 function compareFile(rule, file, hits, allowance) {
   if (!isTextRule(rule) || typeof allowance !== "object") {
-    const limit = allowance ?? 0;
+    const limit = total(allowance);
     if (hits.length > limit) return { regression: { rule, file, hits, limit } };
     return {};
   }
   const actual = tally(hits);
-  const excess = Object.entries(actual).filter(([text, count]) => count > (allowance[text] ?? 0)).map(([text, count]) => [text, count - (allowance[text] ?? 0)]);
+  const allowed = (text) => (Object.hasOwn(allowance, text) ? allowance[text] : 0);
+  const excess = Object.entries(actual).filter(([text, count]) => count > allowed(text)).map(([text, count]) => [text, count - allowed(text)]);
   if (excess.length === 0) return {};
   const unexpected = new Set(excess.map(([text]) => text));
   const extra = excess.reduce((sum, [, count]) => sum + count, 0);
@@ -283,13 +285,45 @@ function writeJson(file, value) {
   writeFileSync(file, `${JSON.stringify(sortKeys(value), null, 2)}\n`);
 }
 
+const isKeyed = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const isCount = (value) => Number.isInteger(value) && value >= 0;
+const isAllowance = (value) => isCount(value) || (isKeyed(value) && Object.values(value).every(isCount));
+
+function isBaseline(value) {
+  if (!isKeyed(value)) return false;
+  const { adopted = [], ...rules } = value;
+  return Array.isArray(adopted) && adopted.every((id) => typeof id === "string")
+    && Object.values(rules).every((files) => isKeyed(files) && Object.values(files).every(isAllowance));
+}
+
+function readBaseline(file, { name, explicit }) {
+  let source;
+  try {
+    source = readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") return { problem: `${name} を読めない（${error.message}）。` };
+    return explicit ? { problem: `--baseline で指定した ${name} がない。` } : { baseline: {} };
+  }
+  let baseline;
+  try {
+    baseline = JSON.parse(source);
+  } catch (error) {
+    return { problem: `${name} を JSON として読めない（${error.message}）。` };
+  }
+  if (!isBaseline(baseline)) return { problem: `${name} は baseline の形ではない。--init が作る形（adopted はルール名の配列、ほかのキーはルールごとの「ファイル: 件数」か「ファイル: { 本文: 件数 }」）にする。` };
+  return { baseline };
+}
+
 function parseArguments(argv) {
-  const options = { root: process.cwd(), config: "harness.config.json", baseline: "harness-baseline.json", mode: "check" };
+  const options = { root: process.cwd(), config: "harness.config.json", baseline: "harness-baseline.json", explicitBaseline: false, mode: "check" };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--root") options.root = path.resolve(argv[(index += 1)]);
     else if (argument === "--config") options.config = argv[(index += 1)];
-    else if (argument === "--baseline") options.baseline = argv[(index += 1)];
+    else if (argument === "--baseline") {
+      options.baseline = argv[(index += 1)];
+      options.explicitBaseline = true;
+    }
     else if (argument === "--init") options.mode = "init";
     else if (argument === "--prune") options.mode = "prune";
     else if (argument === "--adopt") {
@@ -313,6 +347,10 @@ function parseArguments(argv) {
 
 export function run(argv, log = console.log) {
   const options = parseArguments(argv);
+  if (options.explicitBaseline && !options.baseline) {
+    log("✖ --baseline にはファイルのパスが要る。");
+    return 1;
+  }
   const configPath = path.resolve(options.root, options.config);
   const baselinePath = path.resolve(options.root, options.baseline);
   const config = JSON.parse(readFileSync(configPath, "utf8"));
@@ -347,7 +385,11 @@ export function run(argv, log = console.log) {
     return 0;
   }
 
-  const baseline = existsSync(baselinePath) ? JSON.parse(readFileSync(baselinePath, "utf8")) : {};
+  const { baseline, problem } = readBaseline(baselinePath, { name: options.baseline, explicit: options.explicitBaseline });
+  if (problem !== undefined) {
+    log(`✖ ${problem}`);
+    return 1;
+  }
 
   if (options.mode === "adopt") {
     if (!config.rules.some((rule) => rule.id === options.rule)) {
