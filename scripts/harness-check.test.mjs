@@ -97,12 +97,13 @@ test("a fixed occurrence fails until pruned, and prune never grows the baseline"
   assert.equal(check(root).code, 1);
 });
 
-const missingBaselineModes = [[], ["--prune"], ["--adopt", "raw-timer"], ["--migrate-text", "code-comment"], ["--rewrite", "code-comment", "src/a.ts"]];
+const baselineReadingModes = [[], ["--prune"], ["--adopt", "raw-timer"], ["--migrate-text", "code-comment"], ["--rewrite", "code-comment", "src/a.ts"]];
+const commentedConfig = { ...config, rules: [...config.rules, { id: "code-comment", pattern: "//", baseline: "text", message: "move it" }] };
 
 test("明示した --baseline のファイルがなければ、どのモードでも理由を出して失敗し、ファイルを作らない", () => {
   for (const name of ["typo.json", "harness-baseline.json"]) {
-    for (const mode of missingBaselineModes) {
-      const root = project({ "src/a.ts": "export const a = 1;\n" }, { ...config, rules: [...config.rules, { id: "code-comment", pattern: "//", baseline: "text", message: "move it" }] });
+    for (const mode of baselineReadingModes) {
+      const root = project({ "src/a.ts": "export const a = 1;\n" }, commentedConfig);
       const { code, output } = check(root, ...mode, "--baseline", name);
       const label = [...mode, name].join(" ");
       assert.equal(code, 1, label);
@@ -126,18 +127,26 @@ test("明示した --baseline は --init で作れ、その後の検査はその
   assert.equal(check(root).code, 1);
 });
 
-test("baseline を JSON のオブジェクトとして読めなければ、明示でも既定でも理由を出して失敗し、書き換えない", () => {
+test("baseline を JSON の baseline の形として読めなければ、どのモードでも理由を出して失敗し、書き換えない", () => {
+  const syntax = /^✖ \S+ を JSON として読めない（.+）。$/u;
+  const shape = /^✖ \S+ は baseline の形ではない。/u;
   const unreadable = [
-    ["", /JSON として読めない（.+）/u],
-    ["{\"adopted\":", /JSON として読めない（.+）/u],
-    ["null", /JSON のオブジェクトではない/u],
-    ["[]", /JSON のオブジェクトではない/u],
-    ["\"raw-timer\"", /JSON のオブジェクトではない/u],
+    ["", syntax],
+    ["{\"adopted\":", syntax],
+    ["null", shape],
+    ["[]", shape],
+    ["\"raw-timer\"", shape],
+    [JSON.stringify(config), shape],
+    [JSON.stringify({ adopted: 5 }), shape],
+    [JSON.stringify({ adopted: [5] }), shape],
+    [JSON.stringify({ "raw-timer": null }), shape],
+    [JSON.stringify({ "raw-timer": [1] }), shape],
+    ...[null, "many", -1, 1.5, [1], { "setTimeout(a, 0);": "1" }].map((allowance) => [JSON.stringify({ "raw-timer": { "src/a.ts": allowance } }), shape]),
   ];
   for (const [content, reason] of unreadable) {
     for (const [name, ...flags] of [["harness-baseline.json"], ["other.json", "--baseline", "other.json"]]) {
-      for (const mode of [[], ["--prune"]]) {
-        const root = project({ "src/a.ts": "export const a = 1;\n", [name]: content });
+      for (const mode of baselineReadingModes) {
+        const root = project({ "src/a.ts": "setTimeout(a, 0);\n", [name]: content }, commentedConfig);
         const { code, output } = check(root, ...mode, ...flags);
         const label = [name, content, ...mode].join(" ");
         assert.equal(code, 1, label);
@@ -146,6 +155,24 @@ test("baseline を JSON のオブジェクトとして読めなければ、明�
         assert.equal(readFileSync(path.join(root, name), "utf8"), content, label);
       }
     }
+  }
+});
+
+test("--init は壊れた baseline も上書きせず、--self-test は明示した baseline を読まない", () => {
+  const broken = project({ "src/a.ts": "export const a = 1;\n", "harness-baseline.json": "{" });
+  const { code, output } = check(broken, "--init");
+  assert.equal(code, 1);
+  assert.match(output, /already exists/u);
+  assert.equal(readFileSync(path.join(broken, "harness-baseline.json"), "utf8"), "{");
+  const examples = { bad: ["setTimeout(run, 0);"], good: ["run();"] };
+  const root = project({}, { ...config, rules: [{ ...config.rules[0], examples }] });
+  assert.equal(check(root, "--self-test", "--baseline", "typo.json").code, 0);
+});
+
+test("--baseline の値がない・空なら、理由を出して失敗する", () => {
+  const root = project({ "src/a.ts": "export const a = 1;\n" });
+  for (const flags of [["--baseline"], ["--init", "--baseline"], ["--baseline", ""]]) {
+    assert.deepEqual(check(root, ...flags), { code: 1, output: "✖ --baseline にはファイルのパスが要る。" }, flags.join(" "));
   }
 });
 

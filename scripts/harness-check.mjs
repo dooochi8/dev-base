@@ -283,6 +283,17 @@ function writeJson(file, value) {
   writeFileSync(file, `${JSON.stringify(sortKeys(value), null, 2)}\n`);
 }
 
+const isKeyed = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const isCount = (value) => Number.isInteger(value) && value >= 0;
+const isAllowance = (value) => isCount(value) || (isKeyed(value) && Object.values(value).every(isCount));
+
+function isBaseline(value) {
+  if (!isKeyed(value)) return false;
+  const { adopted = [], ...rules } = value;
+  return Array.isArray(adopted) && adopted.every((id) => typeof id === "string")
+    && Object.values(rules).every((files) => isKeyed(files) && Object.values(files).every(isAllowance));
+}
+
 function readBaseline(file, { name, explicit }) {
   let source;
   try {
@@ -297,7 +308,7 @@ function readBaseline(file, { name, explicit }) {
   } catch (error) {
     return { problem: `${name} を JSON として読めない（${error.message}）。` };
   }
-  if (baseline === null || typeof baseline !== "object" || Array.isArray(baseline)) return { problem: `${name} は JSON のオブジェクトではない。` };
+  if (!isBaseline(baseline)) return { problem: `${name} は baseline の形ではない。--init が作る形（adopted はルール名の配列、ほかのキーはルールごとの「ファイル: 件数」か「ファイル: { 本文: 件数 }」）にする。` };
   return { baseline };
 }
 
@@ -334,6 +345,10 @@ function parseArguments(argv) {
 
 export function run(argv, log = console.log) {
   const options = parseArguments(argv);
+  if (options.explicitBaseline && !options.baseline) {
+    log("✖ --baseline にはファイルのパスが要る。");
+    return 1;
+  }
   const configPath = path.resolve(options.root, options.config);
   const baselinePath = path.resolve(options.root, options.baseline);
   const config = JSON.parse(readFileSync(configPath, "utf8"));
