@@ -283,13 +283,34 @@ function writeJson(file, value) {
   writeFileSync(file, `${JSON.stringify(sortKeys(value), null, 2)}\n`);
 }
 
+function readBaseline(file, { name, explicit }) {
+  let source;
+  try {
+    source = readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") return { problem: `${name} を読めない（${error.message}）。` };
+    return explicit ? { problem: `--baseline で指定した ${name} がない。` } : { baseline: {} };
+  }
+  let baseline;
+  try {
+    baseline = JSON.parse(source);
+  } catch (error) {
+    return { problem: `${name} を JSON として読めない（${error.message}）。` };
+  }
+  if (baseline === null || typeof baseline !== "object" || Array.isArray(baseline)) return { problem: `${name} は JSON のオブジェクトではない。` };
+  return { baseline };
+}
+
 function parseArguments(argv) {
-  const options = { root: process.cwd(), config: "harness.config.json", baseline: "harness-baseline.json", mode: "check" };
+  const options = { root: process.cwd(), config: "harness.config.json", baseline: "harness-baseline.json", explicitBaseline: false, mode: "check" };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === "--root") options.root = path.resolve(argv[(index += 1)]);
     else if (argument === "--config") options.config = argv[(index += 1)];
-    else if (argument === "--baseline") options.baseline = argv[(index += 1)];
+    else if (argument === "--baseline") {
+      options.baseline = argv[(index += 1)];
+      options.explicitBaseline = true;
+    }
     else if (argument === "--init") options.mode = "init";
     else if (argument === "--prune") options.mode = "prune";
     else if (argument === "--adopt") {
@@ -347,7 +368,11 @@ export function run(argv, log = console.log) {
     return 0;
   }
 
-  const baseline = existsSync(baselinePath) ? JSON.parse(readFileSync(baselinePath, "utf8")) : {};
+  const { baseline, problem } = readBaseline(baselinePath, { name: options.baseline, explicit: options.explicitBaseline });
+  if (problem !== undefined) {
+    log(`✖ ${problem}`);
+    return 1;
+  }
 
   if (options.mode === "adopt") {
     if (!config.rules.some((rule) => rule.id === options.rule)) {
