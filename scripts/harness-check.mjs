@@ -73,6 +73,7 @@ const isGlobList = (value) => Array.isArray(value) && value.every((glob) => type
 export function configProblems(config) {
   const problems = [];
   for (const rule of config.rules) {
+    if (rule.id === "adopted") problems.push("[adopted] id is reserved for the baseline's list of adopted rules");
     for (const key of ["pattern", "message"]) if (typeof rule[key] !== "string") problems.push(`[${rule.id}] ${key} must be a string`);
     if (rule.flags !== undefined && typeof rule.flags !== "string") problems.push(`[${rule.id}] flags must be a string`);
     for (const key of ["include", "allow", "exclude"]) if (rule[key] !== undefined && !isGlobList(rule[key])) problems.push(`[${rule.id}] ${key} must be a list of globs`);
@@ -148,7 +149,7 @@ function isTextRule(rule) {
 }
 
 export function tally(hits = []) {
-  const byText = {};
+  const byText = Object.create(null);
   for (const hit of hits) byText[hit.key ?? hit.text] = (byText[hit.key ?? hit.text] ?? 0) + 1;
   return byText;
 }
@@ -160,7 +161,7 @@ export function total(allowance) {
 
 function compareFile(rule, file, hits, allowance) {
   if (!isTextRule(rule) || typeof allowance !== "object") {
-    const limit = allowance ?? 0;
+    const limit = total(allowance);
     if (hits.length > limit) return { regression: { rule, file, hits, limit } };
     return {};
   }

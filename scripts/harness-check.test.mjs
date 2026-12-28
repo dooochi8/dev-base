@@ -139,6 +139,7 @@ test("baseline を JSON の baseline の形として読めなければ、どの�
     [JSON.stringify(config), shape],
     [JSON.stringify({ adopted: 5 }), shape],
     [JSON.stringify({ adopted: [5] }), shape],
+    [JSON.stringify({ adopted: ["raw-timer", 5] }), shape],
     [JSON.stringify({ "raw-timer": null }), shape],
     [JSON.stringify({ "raw-timer": [1] }), shape],
     ...[null, "many", -1, 1.5, [1], { "setTimeout(a, 0);": "1" }].map((allowance) => [JSON.stringify({ "raw-timer": { "src/a.ts": allowance } }), shape]),
@@ -181,6 +182,33 @@ test("baseline のパスがディレクトリなら、理由を出して失敗�
   const { code, output } = check(root, "--baseline", "src");
   assert.equal(code, 1);
   assert.match(output, /^✖ src を読めない（EISDIR.*）/u);
+});
+
+test("空・adopted のない形・件数 0 の baseline は、正しい形として受け入れる", () => {
+  for (const [source, baseline] of [
+    ["export const a = 1;\n", {}],
+    ["export const a = 1;\n", { "raw-timer": { "src/a.ts": 0 } }],
+    ["setTimeout(a, 0);\n", { "raw-timer": { "src/a.ts": 1 } }],
+  ]) {
+    const { code, output } = check(project({ "src/a.ts": source, "harness-baseline.json": JSON.stringify(baseline) }));
+    assert.equal(code, 0, output);
+  }
+});
+
+test("件数で数えるルールは、本文の形の記録が残っていても合計を上限にする", () => {
+  const recorded = JSON.stringify({ "raw-timer": { "src/a.ts": { "setTimeout(a, 0);": 1 } } });
+  assert.equal(check(project({ "src/a.ts": "setTimeout(a, 0);\n", "harness-baseline.json": recorded }, config)).code, 0);
+  const { code, output } = check(project({ "src/a.ts": "setTimeout(a, 0);\nsetTimeout(b, 0);\n", "harness-baseline.json": recorded }, config));
+  assert.equal(code, 1);
+  assert.match(output, /src\/a\.ts: 2 found, 1 allowed/u);
+});
+
+test("本文が Object の持つ名前でも件数を記録し、adopted という id のルールは拒む", () => {
+  const root = project({ "src/a.ts": "constructor\n" }, { ...config, rules: [{ id: "bare-name", pattern: "constructor", baseline: "text", message: "rename" }] });
+  assert.equal(check(root, "--init").code, 0);
+  assert.deepEqual(baselineOf(root)["bare-name"], { "src/a.ts": { constructor: 1 } });
+  assert.equal(check(root).code, 0);
+  assert.match(check(project({}, { ...config, rules: [{ ...config.rules[0], id: "adopted" }] })).output, /\[adopted\] id is reserved/u);
 });
 
 test("unknown arguments are rejected", () => {
